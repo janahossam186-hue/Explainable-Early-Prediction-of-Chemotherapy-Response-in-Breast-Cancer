@@ -1,271 +1,126 @@
 # Explainable Early Prediction of Chemotherapy Response in Breast Cancer
 
-Multimodal, longitudinal AI system for early prediction of **pathological complete response (pCR)** vs **non-pCR** to **neoadjuvant chemotherapy (NAC)** in breast cancer. The system fuses **MRI** and **blood tests** acquired at two time points (**T0**: pretreatment, **T1**: after 1–2 cycles), outputs pCR / non-pCR probabilities, and explains each prediction with **Grad-CAM** (MRI) and **SHAP** (blood, fusion). It is served through a secure REST backend and a clinician-facing dashboard, with adversarial / out-of-distribution (OOD) input flagging.
+Senior Project I (CSAI 490), New Giza University, 2026
+**Team:** Jana ElMetwalli, Jana Hossam, Sara Ihab, Hussein Shaaban
+**Advisor:** Dr. Laila Hesham
 
-**Senior Project I – CSAI 490 · New Giza University · 2026** · Advisor: Dr. Laila Hesham
+We aim to predict, about three weeks into chemotherapy given before surgery, whether a breast cancer patient will reach a **pathologic complete response (pCR)**. The inputs are two breast MRI scans, one before treatment (T0) and one early in treatment (T1), plus clinical data.
 
-> ⚠️ An early-warning tool that supports clinicians. It does not prescribe treatment.
+**Research question:** how much does early MRI add to what the clinical data already tells us?
 
----
+> Research prototype for a university project. Not for clinical use.
 
-## Table of Contents
+## Current status
 
-- [Problem Statement](#problem-statement)
-- [Objectives and Success Criteria](#objectives-and-success-criteria)
-- [System Framework](#system-framework)
-  - [Data Processing](#data-processing)
-  - [MRI Branch (STI Architecture)](#mri-branch-sti-architecture)
-  - [Blood Branch](#blood-branch)
-  - [Fusion and Prediction Head](#fusion-and-prediction-head)
-  - [Explainability and Output](#explainability-and-output)
-- [Data](#data)
-- [Evaluation Protocol](#evaluation-protocol)
-- [Functional Requirements](#functional-requirements)
-- [Non-Functional Requirements](#non-functional-requirements)
-- [User Stories](#user-stories)
-- [Project Plan](#project-plan)
-- [Risk Log](#risk-log)
-- [Team](#team)
-
----
-
-## Problem Statement
-
-1. NAC fails in some patients, but doctors only discover this at surgery, which is too late.
-2. Early prediction would allow faster treatment changes.
-3. MRI can detect tumour changes non-invasively after the first cycles.
-4. Existing studies are small, single-timepoint, and poorly validated.
-5. **This project:** a multi-timepoint MRI model (pre + mid-treatment), validated on unseen data.
-
-The overall pCR rate after NAC is 19–30%.
-
-**Guiding question:** can early imaging and clinical or biological data identify at-risk patients before NAC is completed? Predictions must be interpretable and clinically useful, and the system must protect sensitive patient information.
-
-## Objectives and Success Criteria
-
-| # | Phase | Objective | Target |
-|---|---|---|---|
-| O1 | Phase 1 | **MRI-based response prediction:** model using pretreatment and early-treatment MRI, where available, to predict pCR vs non-pCR. Evaluate precision, recall, and the precision–recall curve. | AUC **> 0.923** on an independent test set |
-| O2 | Phase 2 | **MRI and blood-sample integration:** multimodal model combining MRI-derived features with blood-sample measurements, compared with MRI-only and blood-only models on precision, recall, and PR-AUC. | **+0.01 AUC** minimum gain over the best single-modality model |
-| O3 | Phase 3 | **Model evaluation and explainability:** patient-level splits; AUC, precision, recall, F1-score, specificity, PR-AUC, and calibration. Present top features with an explainability method, where supported. | **Top 5** most influential MRI features and blood-sample measurements |
-| O4 | End of project | **Enhance radiologists' prediction:** decision-support interface combining AI pCR / non-pCR probabilities with radiologists' assessments, showing probabilities and main contributing features. Compare with vs without AI on the test set. | **≥ 15%** relative reduction in radiologists' misclassification rate |
-
-## System Framework
-
-Both branches measure change between the same two time points: **T0** (before chemotherapy) and **T1** (after 1–2 cycles).
-
-```
-                         Dataset collection
-                                 │
-                 Quality checks and patient matching
-                 ┌───────────────┴────────────────────────┐
-                 ▼                                        ▼
- ┌──── MRI branch: STI architecture ────┐   ┌──────── Blood branch ────────┐
- │  T0 MRI (pretreatment)               │   │ Blood tests at T0, T1        │
- │  T1 MRI (early-cycle)                │   │ (pretreatment + early-cycle) │
- │        │                             │   │        │                     │
- │  MRI preprocessing                   │   │ Patient-level alignment      │
- │  (scanner harmonization)             │   │ (sync to MRI dates, δt)      │
- │        │                             │   │        │                     │
- │  Automatic 3D modeling               │   │ Blood preprocessing          │
- │        │                             │   │ (missing values,             │
- │  Habitat imaging                     │   │  normalization)              │
- │  (whole tumor + tissue subregions)   │   │        │                     │
- │     ┌──┴───────────┐                 │   │ Feature engineering          │
- │  Encoder T0     Encoder T1           │   │ (Δ = T1 − T0 per marker)     │
- │  (MedicalNet)   (same weights)       │   │        │                     │
- │     │              │                 │   │ Shared MLP encoder           │
- │  Region fusion  Region fusion        │   │ (same weights for T0, T1, Δ) │
- │  (subregions → one)                  │   │        │                     │
- │     └──────┬───────┘                 │   │ Blood feature vector         │
- │  Change vectors: T1 − T0             │   │ (T0 + T1 + Δ embeddings)     │
- │  (whole tumor and habitats)          │   └────────┬─────────────────────┘
- │        │                             │            │
- │  Temporal attention, δt = t1 − t0    │            │
- │  (change over the scan interval)     │            │
- │        │                             │            │
- │  MRI feature vector                  │            │
- │  (T0 + T1 + changes)                 │            │
- └────────┬─────────────────────────────┘            │
-          └──────────────────┬───────────────────────┘
-                             ▼
-     Fusion module (cross-attention or concat + MLP)
-                             │
-     Prediction head (fully connected layers + softmax)  ◄── pCR labels (supervision)
-                     ┌───────┴────────┐
-                     ▼                ▼
-               pCR (e.g. 0.72)   Non-pCR (e.g. 0.28)
-                     └───────┬────────┘
-                             ▼
-   Explainability: Feature importance — Grad-CAM (MRI), SHAP (blood, fusion)
-                   Key drivers — tumor region, biomarkers, Δ change
-                             │
-              Results dashboard (per-patient view)
-                             │
-       Clinician-facing output (probability and evidence)
-```
-
-### Data Processing
-
-- **Dataset collection** → **quality checks and patient matching** before the data is split into the two branches.
-
-### MRI Branch (STI Architecture)
-
-| Step | Description |
+| Part | Status |
 |---|---|
-| Inputs | T0 MRI (pretreatment) and T1 MRI (early-cycle) |
-| MRI preprocessing | Scanner harmonization |
-| Automatic 3D modeling | 3D tumour modelling from the MRI volume |
-| Habitat imaging | Whole tumour + tissue subregions |
-| Encoders T0 / T1 | MedicalNet encoder; T1 encoder uses the same weights as T0 |
-| Region fusion | Per time point, subregions → one representation |
-| Change vectors | T1 − T0, for the whole tumour and the habitats |
-| Temporal attention | δt = t1 − t0; models change over the scan interval |
-| Output | MRI feature vector (T0 + T1 + changes) |
+| DICOM to NIfTI conversion, T0 and T1 | Done, 942 patients |
+| Exploratory data analysis | Done |
+| Tumour mask checks | Done, 2 patients excluded |
+| MRI preprocessing | Done, 940 patients |
+| Clinical branch and clinical-only baseline | Done, test AUC 0.688 ± 0.029 |
+| Clinical machine learning models and tuning | Done |
+| MRI branch (habitats, Siamese 3D ResNet-18, temporal attention) | Designed, not in this repository yet |
+| MRI and clinical fusion, Grad-CAM | Designed, not in this repository yet |
+| Web interface | Design prototype, not in this repository |
 
-### Blood Branch
+All results below use **clinical data only**. There is no MRI model result yet.
 
-| Step | Description |
-|---|---|
-| Inputs | Blood tests at T0 and T1 (pretreatment + early-cycle) |
-| Patient-level alignment | Sync to MRI dates, δt |
-| Blood preprocessing | Missing values, normalization |
-| Feature engineering | Δ = T1 − T0 per marker |
-| Shared MLP encoder | Same weights for T0, T1, Δ |
-| Output | Blood feature vector (T0 + T1 + Δ embeddings) |
+## Repository contents
 
-### Fusion and Prediction Head
+Run the notebooks in this order. They were written for Google Colab.
 
-- **Fusion module:** cross-attention, or concatenation + MLP, over the MRI and blood feature vectors.
-- **Prediction head:** fully connected layers + softmax, supervised with pCR labels.
-- **Output:** P(pCR) and P(non-pCR), which sum to 1.
-
-### Explainability and Output
-
-- **Feature importance:** Grad-CAM for MRI; SHAP for blood and fusion.
-- **Key drivers:** tumour region, biomarkers, Δ change.
-- **Results dashboard:** per-patient view.
-- **Clinician-facing output:** probability and evidence.
+| # | Notebook | What it does |
+|---|---|---|
+| 1 | `ISPY2_T0T1_final.ipynb` | Converts the MRI scans and tumour masks to NIfTI, explores the data, chooses the MRI phases, runs the first mask check, and develops the preprocessing steps on one example patient |
+| 2 | `ISPY2_conversion_v2_2.ipynb` | Re-checks the 22 patients set aside by notebook 1, then runs the final preprocessing on all 940 usable patients |
+| 3 | `ISPY2_clinical_branch.ipynb` | Trains the clinical branch as a baseline, then tunes four machine learning models on the same folds |
 
 ## Data
 
-### Exploratory data analysis: TCGA-BRCA breast imaging (TCIA)
+- **Source:** I-SPY2 Imaging Cohort 1 on The Cancer Imaging Archive (TCIA): 985 patients from the I-SPY2 and ACRIN-6698 trials. Scans are downloaded through the NCI Imaging Data Commons.
+- **Our cohort:** the 942 patients with MRI at both T0 and T1. 307 of them (32.6%) reached pCR.
+- **Converted scans:** [walidk2006/ispy2-t0-t1-dce-nifti](https://huggingface.co/datasets/walidk2006/ispy2-t0-t1-dce-nifti) on Hugging Face (CC BY 4.0).
 
-Source: TCIA, TCGA-BRCA Images; full collection, CC BY 3.0.
+| Subtype | Patients | Reached pCR | pCR rate |
+|---|---|---|---|
+| HR+/HER2- | 367 | 63 | 17.2% |
+| HR-/HER2- | 343 | 137 | 39.9% |
+| HR+/HER2+ | 151 | 57 | 37.7% |
+| HR-/HER2+ | 81 | 50 | 61.7% |
+| **Total** | **942** | **307** | **32.6%** |
 
-| Property | Value |
-|---|---|
-| Size | ≈ 88 GB |
-| Participants / studies / series / images | 139 / 164 / 1,877 / 229,286 |
-| Scan years | 2000–2006 |
-| Modalities | MRI: 1,858 series (137 patients); mammography: 19 series (5 patients) |
-| MRI patients by main series type | DCE 130 · T2/STIR 128 · Diffusion 20 |
-| Patients by number of studies | 1 study: 118 · 2+ studies: 21 |
-| Series per study | median 11 (range 1–28) |
-| Sites / scanners | 7 sites; GE, Siemens, Philips MRI |
+No patient scans are stored in this repository.
 
-**Quality issues**
+## Method
 
-- **Missing:** Study Description in 20 studies; Series Description in 34 series (3 patients).
-- **No annotations:** no tumour segmentations.
-- **Naming:** the same scan types appear under many names across sites.
-- **Mixed protocols:** 4 vendors, 7 sites, 12 years; 1–2,000 slices per series.
-- **Non-original:** ≈ 44% of series are localizers, calibration, or CAD-derived; 23 are screen captures.
+### 1. Conversion and mask checks
 
-**Takeaway:** only 21 patients have 2+ studies and there are no segmentations, so change-over-time modelling and tumour-based features need extra work. Non-original series must be filtered out first.
+Each visit becomes one 4D MRI volume (`dce.nii.gz`) and a tumour mask on the same grid (`tumor_mask.nii.gz`). The MRI is built with highdicom, and the masks are read with dcmqi and placed on the MRI grid with NiBabel.
 
-### Target data
+- **Tumour volume:** compared with the trial's published values where available. 366 of 384 T0 visits and 373 of 384 T1 visits match within 1% or 0.05 cc.
+- **First mask check, all 1,882 visits with a tumour:** a visit is set aside if fewer than 60% of the voxels in its mask brighten by at least 70% after the contrast dye. This found 21 patients, and one more was added after looking at its mask.
+- **Second mask check, those 22 patients (44 visits):** Cohen's kappa between our enhancement map and I-SPY's own marks, at the threshold that fits each visit best. A visit passes at 0.70 or higher and if its mask lies fully on the MRI grid. 42 visits passed, with kappa from 0.78 to 1.00 (median 0.97).
+- **Excluded:** ISPY2-139771 (T1, kappa 0.29) and ISPY2-862244 (T1, kappa 0.21). Parts of their masks fall outside the MRI.
 
-| Priority | Source | Notes |
+This leaves **940 patients, 306 with pCR**.
+
+### 2. MRI preprocessing
+
+1. **Same grid:** keep three phases (before the dye, about 2.5 minutes after, about 7.5 minutes after), turn every scan to the same orientation, and resample to 1.5 mm cubes.
+2. **Brightness and maps:** scale T0 and T1 with one shared range, then compute percentage enhancement (PE) and signal enhancement ratio (SER).
+3. **Solid mask:** join pieces less than 3 mm apart, fill holes, and remove pieces under 0.1 cc. The original mask is kept too.
+4. **Crop:** cut a box around the tumour with a 10 mm border, at least 64 voxels (96 mm) per side. If the tumour is gone at T1, the box is centred on its T0 position.
+
+Each visit is saved as five files: `image.nii.gz`, `pe.nii.gz`, `ser.nii.gz`, `mask_raw.nii.gz` and `mask_solid.nii.gz`. All 940 patients completed with no missing files.
+
+### 3. Clinical branch
+
+Inputs are HR, HER2, MammaPrint risk (MP), age, race and menopausal status. Race and menopausal status go through small embeddings, giving 9 numbers that a fully connected layer turns into a 512-number clinical token. To test it alone, we add a temporary output layer.
+
+Evaluation uses 5 folds balanced by subtype and pCR. Age scaling is fitted on the training patients only, and each test fold is scored once.
+
+### 4. Planned full model
+
+The full model will divide each tumour into habitats from the PE and SER maps, encode T0 and T1 with a shared 3D ResNet-18, model the change between them with temporal attention, and fuse the result with the clinical token using self-attention. Grad-CAM heatmaps will show which regions influenced the prediction.
+
+## Results: clinical data only
+
+Mean ± standard deviation over 5 test folds. Chance level for AUPRC is 0.326.
+
+| Model | Test AUC | Test AUPRC |
 |---|---|---|
-| 1 | Local Egyptian hospital data (e.g. Baheya) | Most desirable; collection deadline early December |
-| 2 | I-SPY 1 and I-SPY 2 | Backup if local data does not arrive |
+| Clinical branch (neural network) | 0.688 ± 0.029 | 0.510 ± 0.051 |
+| Tuned model, chosen by validation score in each fold | 0.694 ± 0.022 | 0.500 ± 0.034 |
 
-Design choices for the data:
+The tuned model comes from logistic regression, SVM, random forest and XGBoost, each tuned with PSO, GWO, ACO, ACO-PSO and PSO-GWO at 100 trials per optimizer. Default settings and random search were the controls.
 
-- MRI and blood tests come from the **same patients** and are matched before training.
-- The project targets datasets with **multiple MRI scans across the NAC process**.
-- **Other MRI types** are added where available.
-- **Subtype and treatment differences** are accounted for where the data permit.
+- Tuning gained only 0.006 AUC over the clinical branch, which is smaller than the variation between folds.
+- The highest average in the full comparison was XGBoost with GWO, at 0.697 ± 0.020.
+- HER2, MammaPrint and HR were kept most often: in 119, 117 and 110 of 120 tuned runs.
 
-## Evaluation Protocol
+These are the numbers the MRI model will have to beat.
 
-- **Splits and test set:** patient-level splits, with evaluation on an **independent, unseen test set**.
-- **Metrics:** AUC, precision, recall, F1-score, specificity, PR-AUC, and calibration. Sensitivity and ROC-AUC are also reported on the test set.
-- **Baselines:** the fused model is benchmarked against **single-modality (MRI-only, blood-only)** and **clinical-only** baselines.
-- **Radiologist comparison:** radiologists' performance is compared with vs without AI support on the test set.
-- **Explainability review:** explanations are generated for the test set and checked by a radiologist.
+## How to run
 
-## Functional Requirements
+**You need:** a Google account for Colab and Drive, and a Hugging Face token saved as the Colab secret `HF_TOKEN`. The notebooks install the extra packages they need. The clinical spreadsheet downloads from TCIA by itself.
 
-| ID | Aspect | Requirement | Description | Validation |
-|---|---|---|---|---|
-| FR-01 | AI Engine | Longitudinal Feature Analysis | Identify changes in MRI and blood-derived features between pretreatment and early-treatment measurements. | Recompute the change features by hand on 3 patients and compare. |
-| FR-02 | AI Engine | Modality-Specific Model Training | Train separate AI models to learn patterns associated with treatment response from MRI data and blood-sample data. | Each model trains on its own and its validation metrics are logged. |
-| FR-03 | AI Engine | Multimodal Fusion | Combine MRI and blood-derived information across both time points to estimate the probability of achieving pCR. | Compare fused and single-modality models on the same split and report the difference. |
-| FR-04 | AI Engine | Treatment-Response Prediction | Output the estimated probability of pCR and of non-pCR based on the available input data. | pCR and non-pCR probabilities sum to 1 for every test case. |
-| FR-05 | AI Engine | Prediction Explainability | Provide supporting evidence through relevant MRI regions and influential blood-derived features. | Heatmaps and feature scores exist for every prediction; reviewed with a radiologist. |
-| FR-06 | Software | RESTful API Data Ingestion & Routing | Secure REST API endpoints to receive, parse and route uploaded NIfTI/DICOM imaging files and CSV clinical records. | Each upload is parsed, saved to the right place and returns the expected status code; requests without a valid login or token are rejected. |
-| FR-07 | Software | Relational Database Schema and ORM Management | ORM connected to a relational database storing patient demographic records, file storage paths, and historical inference logs, with strict foreign key constraints. | Run the migrations, then insert test patients. |
-| FR-08 | Software | Client-Side Responsive Dashboard Interface | Responsive web interface to upload files, trigger server requests, and inspect patient summary cards and result tables. | Complete the full flow (upload → request → summary cards and results table) on desktop, tablet and phone screen sizes. |
-| FR-09 | Security | Authentication and Role-Based Access | Authenticate every user and enforce role-based permissions (clinician, researcher, admin) on uploads, results, and exports; sessions expire. | Missing login or wrong role is denied; tokens expire. |
-| FR-10 | Security | Adversarial and OOD Input Flagging | Flag inputs that look adversarial or far from the training data and route them to clinician review instead of a confident score. | Detection rate on crafted and shifted inputs, plus false-alarm rate on clean data. |
+1. **Set the paths.** Change the Google Drive folders in the settings cells to your own.
+2. **Notebook 1.** Put `ISPY2_T0T1_series_list.csv` in `MyDrive/ISPY2`. The conversion part uploads to Hugging Face, so set `HF_USERNAME` to your own account and use a write token. To reuse our converted scans instead, run the settings and setup cells, then continue from the **EDA** heading. The volume check also needs `Multi-feature-MRI-NACT-Data.xlsx` in the same folder. This notebook saves `pts.csv`, `vis.csv` and `set_aside_patients.csv`.
+3. **Notebook 2.** Keep `TEST_ONLY = True`, so that nothing is uploaded. It reads the three files from notebook 1 and needs about 6 to 9 GB of free Drive space. If Colab disconnects during preprocessing, run it again and finished patients are skipped.
+4. **Notebook 3.** Set `FOLDER` to a Drive folder that contains `pts.csv` from notebook 2. A CPU is enough. It creates `folds.csv`, and the MRI branch must use the same folds.
 
-## Non-Functional Requirements
+**Main libraries:** highdicom, pydicom, dcmqi, NiBabel, TorchIO, SimpleITK, SciPy, idc-index, PyTorch, scikit-learn, XGBoost, pandas, Matplotlib.
 
-| ID | Aspect | Requirement | Description | Validation |
-|---|---|---|---|---|
-| NFR-1 | AI Engine | Response Time | Generate a prediction within an acceptable time after all required inputs are processed. | Time predictions on sample cases against a team-set target. |
-| NFR-2 | AI Engine | Explainability | Provide interpretable explanations when supported by the implemented methods. | Explanations generated for the test set and checked by a radiologist. |
-| NFR-3 | AI Engine | Clinical Safety | Communicate that predictions support clinical review and do not independently determine treatment changes. | Every output screen carries the clinical-review notice. |
-| NFR-4 | AI Engine | Model Evaluation | Evaluate with sensitivity, specificity, precision, F1-score, and ROC-AUC where applicable. | Report these metrics on the test set. |
-| NFR-5 | AI Engine | Hospital System Integration | Architecture supports integration with hospital information systems if interfaces and permissions are available. | Architecture review documents the needed interface points and permissions. |
-| NFR-6 | Security | Adversarial Robustness | Evaluate against evasion attacks on MRI and blood features; report clean vs adversarial AUC at set perturbation budgets. | Attack suite run on the baseline and change-based models. |
-| NFR-7 | Security | Privacy | No patient identifiers in DICOM headers, logs, or model artifacts; test the model for membership-inference leakage. | Membership-inference test shows no meaningful leakage; header and log audit finds no identifiers. |
-| NFR-8 | Security | Encryption | Encrypt data in transit (TLS) and at rest, covering the database and stored scans. | Traffic capture shows no plaintext; stored files are unreadable without the key. |
-| NFR-9 | Software | Timeframe | Complete HTTP request handling, file parsing, and data retrieval within a reasonable timeframe under normal local testing. | Time 20+ upload, parse and retrieval requests; report median and slowest times against a target set in advance. |
-| NFR-10 | Software | Error Handling | Handle invalid file formats, missing fields, or runtime exceptions without crashing the server process. | Send a wrong file type, a corrupted DICOM, a CSV with missing columns, an empty upload, and a deliberately triggered server error. |
+## Limitations
 
-## User Stories
+- Results so far use clinical data only and come from one cohort. There is no external validation yet.
+- Published tumour volumes were available for only 384 of the 942 patients.
+- The kappa check was run on the 22 set-aside patients, not on the whole cohort.
 
-- **US-01 · Radiologist (treatment response prediction and explainability):** as a radiologist, I want to view the AI-predicted treatment response based on the patient's available MRI examinations and blood biomarker data, along with an explanation of the prediction, so that I can understand the factors contributing to the prediction and identify patients who may be showing early signs of non-response to neoadjuvant chemotherapy.
-- **US-02 · Oncologist (clinical assessment support):** as an oncologist, I want to review the AI-generated treatment response prediction and any non-response warnings, so that I can identify patients who may require further clinical assessment and make informed decisions about their care.
+## Data citation
 
-## Project Plan
+The I-SPY2 and ACRIN-6698 data are licensed CC BY 4.0. If you use them, cite:
 
-Timeline: October – April.
-
-| Task | Owner(s) |
-|---|---|
-| Identifying relevant papers | Sara Ihab (security angle), Jana Hossam, Jana El Metwalli, Hussein Shaaban |
-| Identifying gaps | Sara Ihab (security angle), Jana Hossam, Jana El Metwalli, Hussein Shaaban |
-| Understanding previous work & writing literature review | Sara Ihab (security angle), Jana Hossam, Jana El Metwalli, Hussein Shaaban |
-| Local data collection | Whole team |
-| Initial features | Jana El Metwalli, Jana Hossam |
-| Initial interface | Hussein Shaaban |
-| Rest of features | Jana Hossam, Jana El Metwalli |
-| Interface completion | Hussein Shaaban |
-| Security testing and code security assurance | Sara Ihab |
-
-## Risk Log
-
-| Risk | Detail | Plan |
-|---|---|---|
-| Local data may not arrive | Egyptian hospital data (e.g. Baheya) is the most desirable but hard to obtain. | Allow until early December to collect local data; otherwise use I-SPY 1 and I-SPY 2. |
-| Thin security literature | The cybersecurity angle is less researched for this project, so pipeline-security papers are hard to find. | Study the literature on adversarial attacks against AI healthcare systems and apply it to this project. |
-| MRIs are not routine procedures | Most MRI models use one pretreatment scan, but the strongest signal comes from how the tumour changes after the first scan. | Target datasets with multiple MRI scans across the NAC process. |
-| XAI needs expert oversight | A radiologist must supervise the XAI outputs. | Find an expert radiologist and review the XAI outputs with them. |
-| Hardware (GPU) requirements | The datasets are large and need GPU hardware to train and run the models. | — |
-
-## Team
-
-| Name | ID |
-|---|---|
-| Jana ElMetwalli | 202301914 |
-| Sara Ihab | 202301226 |
-| Jana Hossam | 202302710 |
-| Hussein Shaaban | 202300713 |
-
-**Advisor:** Dr. Laila Hesham, New Giza University
-
-**Repository:** `github.com/janahossam186-hue/Explainable-Early-Prediction-of-Chemotherapy-Response-in-Breast-Cancer`
+- I-SPY2 collection, The Cancer Imaging Archive. https://doi.org/10.7937/TCIA.D8Z0-9T85
+- ACRIN-6698 collection, The Cancer Imaging Archive. https://doi.org/10.7937/tcia.kk02-6d95
